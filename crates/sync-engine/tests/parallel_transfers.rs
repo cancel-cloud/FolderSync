@@ -1,3 +1,5 @@
+#[path = "support/crash.rs"]
+mod crash_support;
 use foldersync_engine::*;
 use std::{
     fs,
@@ -283,39 +285,24 @@ fn parallel_crash_child() {
     let mut e = Engine::open(&root.join("state")).unwrap();
     let t = e.tasks().unwrap().remove(0);
     let p = e.preview(&t.id).unwrap();
+    crash_support::interrupt_during_write(&root, &t.b, 2);
     e.apply(&p.id, false).unwrap();
 }
 
 #[test]
 fn killed_parallel_process_recovers_both_stages_and_retries() {
-    use std::process::{Command, Stdio};
     let (d, e, mut t) = fixture(Mode::Copy, 2, 512);
+    // One file is visible before the batch completion transaction commits.
+    fs::write(t.a.join("already"), b"published").unwrap();
     for i in 0..2 {
         fs::write(t.a.join(format!("f{i}")), vec![i as u8; 1024 * 1024]).unwrap();
     }
     drop(e);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "parallel_crash_child", "--nocapture"])
-        .env("FOLDERSYNC_PARALLEL_CRASH_FIXTURE", d.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    let observed = loop {
-        if active_stages(&t.b) == 2 {
-            break true;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let _ = child.kill();
-    child.wait().unwrap();
-    assert!(
-        observed,
-        "Child never reached two partial destination stages"
+    crash_support::crash_writer(
+        d.path(),
+        "parallel_crash_child",
+        "FOLDERSYNC_PARALLEL_CRASH_FIXTURE",
+        2,
     );
     for i in 0..2 {
         assert!(!t.b.join(format!("f{i}")).exists());
@@ -327,7 +314,8 @@ fn killed_parallel_process_recovers_both_stages_and_retries() {
             .iter()
             .any(|p| p.status == "Interrupted")
     );
-    assert_eq!(fs::read_dir(&t.b).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&t.b).unwrap().count(), 1);
+    assert_eq!(fs::read(t.b.join("already")).unwrap(), b"published");
     t.bandwidth_kib = 0;
     e.save_task(&t).unwrap();
     let p = e.preview(&t.id).unwrap();
@@ -342,4 +330,8 @@ fn killed_parallel_process_recovers_both_stages_and_retries() {
             vec![i as u8; 1024 * 1024]
         );
     }
+    assert_eq!(fs::read(t.b.join("already")).unwrap(), b"published");
+    drop(e);
+    crash_support::assert_clean(d.path());
+    d.close().unwrap();
 }

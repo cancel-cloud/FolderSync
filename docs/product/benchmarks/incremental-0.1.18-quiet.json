@@ -1,0 +1,52 @@
+{
+  "automatic_equal_reconciliation": {
+    "metrics": {
+      "copied_bytes": 0,
+      "hashed_bytes": 665280000,
+      "lineage_links": 0,
+      "peak_workers": 0,
+      "queued_paths": 1,
+      "reconciliations": 1,
+      "scanned_entries": 70700,
+      "watch_events": 0
+    },
+    "wall_ms": 60749
+  },
+  "build": "release",
+  "bytes_per_side": 332640000,
+  "files_per_side": 35000,
+  "fresh_fixture": true,
+  "manual_preview_apply": {
+    "metrics": {
+      "copied_bytes": 0,
+      "hashed_bytes": 1330560000,
+      "lineage_links": 0,
+      "peak_workers": 0,
+      "queued_paths": 0,
+      "reconciliations": 1,
+      "scanned_entries": 141400,
+      "watch_events": 0
+    },
+    "wall_ms": 36480
+  },
+  "native_single_file_apply_excluding_debounce": {
+    "metrics": {
+      "copied_bytes": 153,
+      "hashed_bytes": 918,
+      "lineage_links": 0,
+      "peak_workers": 1,
+      "queued_paths": 1,
+      "reconciliations": 0,
+      "scanned_entries": 8,
+      "watch_events": 2
+    },
+    "operations": 1,
+    "wall_ms": 341
+  },
+  "verified_single_file_destination": true,
+  "version": "0.1.18",
+  "date": "2026-12-16",
+  "engine_ref": "v0.1.18",
+  "environment": "Windows x64, C: SSD, quieter desktop after background jobs finished. BelowNormal priority, single trial without concurrent project builds.",
+  "executable_sha256": "7D72E8BA5581EF1D26C50B25095B4481FEDBC8C88FDDBD7C16CC45EFE0E37E3D"
+}

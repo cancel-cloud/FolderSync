@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-16",
+  "engine_commit": "f8202148642debc4bb7ed678c86edba7ee9cc82c",
+  "environment": "Windows x64, C: SSD, busy desktop. Backup and update reported at start. Process set to BelowNormal during setup. Concurrent test builds. Single trial before the recovery changes.",
+  "automatic_equal_reconciliation": {
+    "metrics": {
+      "copied_bytes": 0,
+      "hashed_bytes": 665280000,
+      "lineage_links": 0,
+      "peak_workers": 0,
+      "queued_paths": 1,
+      "reconciliations": 1,
+      "scanned_entries": 70700,
+      "watch_events": 0
+    },
+    "wall_ms": 74086
+  },
+  "build": "release",
+  "bytes_per_side": 332640000,
+  "files_per_side": 35000,
+  "fresh_fixture": true,
+  "manual_preview_apply": {
+    "metrics": {
+      "copied_bytes": 0,
+      "hashed_bytes": 1330560000,
+      "lineage_links": 0,
+      "peak_workers": 0,
+      "queued_paths": 0,
+      "reconciliations": 1,
+      "scanned_entries": 141400,
+      "watch_events": 0
+    },
+    "wall_ms": 99596
+  },
+  "native_single_file_apply_excluding_debounce": {
+    "metrics": {
+      "copied_bytes": 153,
+      "hashed_bytes": 918,
+      "lineage_links": 0,
+      "peak_workers": 1,
+      "queued_paths": 1,
+      "reconciliations": 0,
+      "scanned_entries": 8,
+      "watch_events": 2
+    },
+    "operations": 1,
+    "wall_ms": 1922
+  },
+  "verified_single_file_destination": true,
+  "version": "0.1.18"
+}

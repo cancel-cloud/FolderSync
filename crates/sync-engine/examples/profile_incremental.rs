@@ -16,6 +16,8 @@ fn main() -> Result<()> {
         .unwrap()
         .to_path_buf();
     let reuse = std::env::args().nth(1);
+    fs::create_dir_all(repo.join(".tools"))?;
+    let mut fixture = None;
     let output = if let Some(path) = &reuse {
         let path = fs::canonicalize(path)?;
         ensure!(
@@ -34,10 +36,11 @@ fn main() -> Result<()> {
         );
         path
     } else {
-        let path = repo
-            .join(".tools")
-            .join(format!("FolderSync-Incremental-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path)?;
+        let fresh = tempfile::Builder::new()
+            .prefix("FolderSync-Incremental-")
+            .tempdir_in(repo.join(".tools"))?;
+        let path = fresh.path().to_path_buf();
+        fixture = Some(fresh);
         path
     };
     let task = Task {
@@ -115,15 +118,18 @@ fn main() -> Result<()> {
     ensure!(incremental.operations.len() < 10);
     ensure!(fs::read(task.b.join(relative))? == b"a real incremental change");
     let report = json!({
-        "version": env!("CARGO_PKG_VERSION"), "build": "release", "fixture": output,
+        "version": env!("CARGO_PKG_VERSION"), "build": "release", "fresh_fixture": reuse.is_none(),
         "files_per_side": count, "bytes_per_side": bytes,
         "manual_preview_apply": {"wall_ms": manual_ms, "metrics": manual.metrics},
         "automatic_equal_reconciliation": {"wall_ms": automatic_ms, "metrics": automatic.metrics},
         "native_single_file_apply_excluding_debounce": {"wall_ms": incremental_ms, "metrics": incremental.metrics, "operations": incremental.operations.len()},
         "verified_single_file_destination": true
     });
-    let path = repo.join("docs/product/benchmarks/incremental-0.1.9.json");
-    fs::write(&path, serde_json::to_vec_pretty(&report)?)?;
+    drop(watch);
+    drop(engine);
+    if let Some(fresh) = fixture {
+        fresh.close()?;
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

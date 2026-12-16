@@ -4,8 +4,8 @@
   <p><strong>Keep two folders in sync on Windows.</strong><br>
   Review changes before you apply them, then let FolderSync watch for the next save.</p>
   <p>
-    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.18/FolderSync_0.1.18_x64-setup.exe"><strong>Download for Windows x64</strong></a>
-    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.18">Release notes</a>
+    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.19/FolderSync_0.1.19_x64-setup.exe"><strong>Download for Windows x64</strong></a>
+    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.19">Release notes</a>
     &nbsp; · &nbsp; <a href="docs/product/release-0.1.17.md">Performance report</a>
   </p>
   <p>Windows x64 &nbsp; · &nbsp; Rust + Tauri 2 &nbsp; · &nbsp; English / Deutsch &nbsp; · &nbsp; <a href="LICENSE">MIT</a></p>
@@ -14,6 +14,8 @@
 ---
 
 Connect a working folder to another drive, a USB disk or a reachable network share. FolderSync runs on your PC, keeps its index and file versions locally, and needs no account or cloud service. You can run it on demand, on a schedule or from the system tray.
+
+**[0.1.19 crash recovery](docs/product/release-0.1.19.md)** · FolderSync can resume cleanup after an interrupted transfer and recover verified file versions when a drive returns.
 
 **[0.1.18 security update](docs/product/release-0.1.18.md)** · The updater now uses the signed Windows installer directly with ZIP support removed. Existing tasks and sync settings stay in place.
 
@@ -43,6 +45,18 @@ Small-file figures are medians of three trials using an indexed folder pair and 
 Earlier installed build. The current version keeps run messages in a fixed status area.
 
 </details>
+
+### What happens with 35,000 files per side?
+
+**341 ms for one queued edit** on a quieter PC. FolderSync checked eight entries, verified the destination and skipped a full scan.
+
+| Windows SSD · same 0.1.18 build | Busy desktop | Quieter desktop | Time saved |
+|:--|--:|--:|--:|
+| One queued edit | 1,922 ms | **341 ms** | 82% |
+| Manual Preview and Apply | 99.596 s | **36.480 s** | 63% |
+| Automatic verification | 74.086 s | **60.749 s** | 18% |
+
+Each column represents one run. The two full checks verified unchanged trees. The edit timer excludes event delivery and the wait for writes to settle. [See the original measurements](docs/product/crash-recovery-and-benchmark.md) and [the separate 0.1.19 results](docs/product/release-0.1.19.md).
 
 ## Start with one folder pair
 

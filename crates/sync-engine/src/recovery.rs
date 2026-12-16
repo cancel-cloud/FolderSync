@@ -30,6 +30,84 @@ impl Engine {
         };
         crate::fs::safe_path(self.storage(), &relative)
     }
+    // A verified version can reach its final name just before the process dies.
+    // Record its original name and digest before committing any filesystem change.
+    fn begin_version_change(&self, v: &Version) -> Result<()> {
+        self.index.db.execute(
+            "INSERT INTO version_intents VALUES(?,?)",
+            params![v.id, serde_json::to_string(v)?],
+        )?;
+        Ok(())
+    }
+
+    fn finish_version_change(&self, v: &Version, present: bool) -> Result<()> {
+        let tx = self.index.db.unchecked_transaction()?;
+        if present {
+            tx.execute(
+                "INSERT INTO versions VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
+                params![v.id, v.task_id, serde_json::to_string(v)?],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM versions WHERE id=? AND task=?",
+                params![v.id, v.task_id],
+            )?;
+        }
+        tx.execute("DELETE FROM version_intents WHERE id=?", [&v.id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn store_version(
+        &self,
+        task: &Task,
+        source: &std::path::Path,
+        v: &Version,
+        metrics: &mut Metrics,
+    ) -> Result<()> {
+        self.begin_version_change(v)?;
+        if let Err(error) = self.transfer(source, &v.stored, &v.digest, None, task, metrics) {
+            // Cancellation before publication needs no later catalog repair.
+            if matches!(std::fs::symlink_metadata(&v.stored), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.index
+                    .db
+                    .execute("DELETE FROM version_intents WHERE id=?", [&v.id])?;
+            }
+            return Err(error);
+        }
+        self.finish_version_change(v, true)
+    }
+
+    pub(crate) fn recover_version_intents(&self) -> Result<()> {
+        let rows = self
+            .index
+            .db
+            .prepare("SELECT id,json FROM version_intents ORDER BY rowid")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, json) in rows {
+            let v: Version = serde_json::from_str(&json)?;
+            ensure!(v.id == id, "Version intent identity mismatch");
+            let path = self.checked_version_path(&v)?;
+            let present = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    ensure!(
+                        metadata.is_file()
+                            && crate::fs::hash_file(&path, &mut Metrics::default())?.0 == v.digest,
+                        "Interrupted version failed integrity check: {}",
+                        path.display()
+                    );
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            self.finish_version_change(&v, present)?;
+        }
+        Ok(())
+    }
+
     pub fn recovery_tasks(&self) -> Result<Vec<RecoveryTask>> {
         let mut statement=self.index.db.prepare("SELECT r.json,r.archived_at,count(v.id) FROM recovery_tasks r JOIN versions v ON v.task=r.id GROUP BY r.id ORDER BY r.archived_at DESC,r.id")?;
         let rows = statement.query_map([], |r| {
@@ -160,7 +238,6 @@ impl Engine {
             }
             let id = uuid::Uuid::new_v4().to_string();
             let stored = self.new_version_path(&t.id, &id)?;
-            self.transfer(path, &stored, digest, None, t, &mut m)?;
             let v = Version {
                 id,
                 task_id: t.id.clone(),
@@ -170,10 +247,7 @@ impl Engine {
                 stored,
                 created_at: now(),
             };
-            self.index.db.execute(
-                "INSERT INTO versions VALUES(?,?,?)",
-                params![v.id, t.id, serde_json::to_string(&v)?],
-            )?;
+            self.store_version(t, path, &v, &mut m)?;
             std::fs::remove_file(path)?;
         }
         self.index.db.execute(
@@ -182,13 +256,19 @@ impl Engine {
         )?;
         Ok(digest)
     }
-    pub(crate) fn recover_displaced(&self) -> Result<()> {
+    // The coordinator owns recovery. Transfer workers must never reap live stages.
+    pub(crate) fn retry_file_recovery(&self, id: &str) -> Result<()> {
+        self.recover_displaced(Some(id))?;
+        self.recover_stages(Some(id))
+    }
+
+    pub(crate) fn recover_displaced(&self, task: Option<&str>) -> Result<()> {
         let mut statement = self
             .index
             .db
-            .prepare("SELECT path,task,relative,side FROM displaced")?;
+            .prepare("SELECT path,task,relative,side FROM displaced WHERE ?1 IS NULL OR task=?1")?;
         let rows = statement
-            .query_map([], |r| {
+            .query_map([task], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -242,32 +322,33 @@ impl Engine {
                 continue;
             }
             let target = self.checked_version_path(&version)?;
-            // Remove the catalog reference first: interruption can leave an
-            // orphaned protected file, never a dangling restore entry.
-            self.index
-                .db
-                .execute("DELETE FROM versions WHERE id=?", [&version.id])?;
+            // If interrupted, retain the existing catalog entry while the file
+            // still exists, or finish removing it on restart.
+            self.begin_version_change(&version)?;
             match std::fs::remove_file(target) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.finish_version_change(&version, true)?;
+                    return Err(e.into());
+                }
             }
+            self.finish_version_change(&version, false)?;
         }
         Ok(())
     }
-    pub(crate) fn recover_stages(&self) -> Result<()> {
-        let mut s = self.index.db.prepare("SELECT path,task FROM staging")?;
+    pub(crate) fn recover_stages(&self, task: Option<&str>) -> Result<()> {
+        let mut s = self
+            .index
+            .db
+            .prepare("SELECT path,task FROM staging WHERE ?1 IS NULL OR task=?1")?;
         let rows = s
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([task], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(s);
         for (path, id) in rows {
-            let Ok((t, _, _, _, _)) = self.index.recovery_context(&id) else {
-                continue;
-            };
-            if self.validate_recovery_pair(&t).is_err() {
-                continue;
-            }
             let path = std::path::PathBuf::from(path);
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -275,14 +356,24 @@ impl Engine {
             if !name.starts_with(".foldersync-stage-") {
                 continue;
             }
-            let mut checked = None;
-            for root in [&t.a, &t.b, self.storage()] {
-                if let Ok(relative) = path.strip_prefix(root) {
-                    checked = Some(crate::fs::safe_path(root, &relative.to_string_lossy())?);
-                    break;
+            let checked = if let Ok(relative) = path.strip_prefix(self.storage()) {
+                crate::fs::safe_path(self.storage(), &relative.to_string_lossy())?
+            } else {
+                let Ok((t, _, _, _, _)) = self.index.recovery_context(&id) else {
+                    continue;
+                };
+                let (root, side) = if path.starts_with(&t.a) {
+                    (&t.a, "A")
+                } else if path.starts_with(&t.b) {
+                    (&t.b, "B")
+                } else {
+                    continue;
+                };
+                if self.validate_recovery_root(&t, side).is_err() {
+                    continue;
                 }
-            }
-            let Some(checked) = checked else { continue };
+                crate::fs::safe_path(root, &path.strip_prefix(root)?.to_string_lossy())?
+            };
             match std::fs::symlink_metadata(&checked) {
                 Ok(m) => {
                     ensure!(m.is_file() && !m.is_symlink(), "Unsafe owned staging file");

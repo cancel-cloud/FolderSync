@@ -266,7 +266,10 @@ impl Engine {
         if stage.exists() {
             let _ = fs::remove_file(&stage);
         }
-        if reserved.is_none() && !stage.exists() {
+        // An access or network error is not proof the temporary file is gone.
+        if reserved.is_none()
+            && matches!(fs::symlink_metadata(&stage), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
             self.index.db.execute(
                 "DELETE FROM staging WHERE path=?",
                 [stage.to_string_lossy().as_ref()],

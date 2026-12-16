@@ -41,6 +41,7 @@ impl Engine {
         };
         let result = (|| {
             self.validate(&t)?;
+            self.retry_file_recovery(&t.id)?;
             let mut keys = BTreeSet::new();
             let mut display_paths = std::collections::BTreeMap::new();
             let (mut a, mut b) = (Tree::new(), Tree::new());
@@ -133,9 +134,10 @@ impl Engine {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: ProgressState::default(),
         };
+        engine.recover_version_intents()?;
         engine.recover_legacy_catalog()?;
-        engine.recover_displaced()?;
-        engine.recover_stages()?;
+        engine.recover_displaced(None)?;
+        engine.recover_stages(None)?;
         Ok(engine)
     }
     pub fn storage(&self) -> &Path {
@@ -281,6 +283,7 @@ impl Engine {
         };
         let result = (|| {
             self.validate(&t)?;
+            self.retry_file_recovery(&t.id)?;
             let mut a = syncfs::scan_controlled(
                 &t.a,
                 &t.scope,
@@ -733,7 +736,6 @@ impl Engine {
         let source = syncfs::safe_path(root, path)?;
         let id = uuid::Uuid::new_v4().to_string();
         let stored = self.new_version_path(&t.id, &id)?;
-        self.transfer(&source, &stored, &entry.digest, None, t, m)?;
         let v = Version {
             id,
             task_id: t.id.clone(),
@@ -743,11 +745,7 @@ impl Engine {
             stored,
             created_at: now(),
         };
-        self.index.db.execute(
-            "INSERT INTO versions VALUES(?,?,?)",
-            params![v.id, t.id, serde_json::to_string(&v)?],
-        )?;
-        Ok(())
+        self.store_version(t, &source, &v, m)
     }
     fn copy(
         &self,
