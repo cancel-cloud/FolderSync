@@ -33,19 +33,22 @@ pub fn start(app: tauri::AppHandle, runtime: super::Runtime, mut de: bool) {
         let mut last = None;
         let mut last_tooltip = String::new();
         let mut refresh_at = Instant::now();
+        let mut metadata_revision = None;
+        let mut expires = refresh_at;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             // Metadata is best-effort; never wait on the engine mutex held by
             // a scan or transfer. The progress snapshot remains independent.
             if Instant::now() >= refresh_at {
                 refresh_at = Instant::now() + Duration::from_secs(1);
-                if let Ok(engine) = runtime.engine.try_lock() {
-                    if let Ok(tasks) = engine.tasks() {
-                        names = tasks.into_iter().map(|task| (task.id, task.name)).collect();
-                    }
-                    if let Ok(language) = engine.setting("language") {
-                        de = language.as_deref() == Some("de");
-                    }
+                if let Ok(engine) = runtime.engine.try_lock()
+                    && (metadata_revision != Some(engine.revision()) || Instant::now() >= expires)
+                    && let (Ok(tasks), Ok(language)) = (engine.tasks(), engine.setting("language"))
+                {
+                    names = tasks.into_iter().map(|task| (task.id, task.name)).collect();
+                    de = language.as_deref() == Some("de");
+                    metadata_revision = Some(engine.revision());
+                    expires = Instant::now() + Duration::from_secs(30);
                 }
             }
             let current = progress.snapshot();

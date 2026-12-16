@@ -13,8 +13,7 @@ struct Watched {
     watch_retry_at: Instant,
     recovery_pending: bool,
     reconciled_at: Instant,
-    last: Option<Instant>,
-    events: u64,
+    ready_at: Option<Instant>,
     failures: u32,
     retry_at: Instant,
 }
@@ -33,39 +32,71 @@ fn initial_work(
 pub fn start(app: tauri::AppHandle, r: Runtime) {
     std::thread::spawn(move || {
         let mut watched: HashMap<String, Watched> = HashMap::new();
+        // A single pending signal covers all tasks. Paths stay in their collectors.
+        let (wake, signals) = std::sync::mpsc::sync_channel(1);
+        let open_watch = |task: &Task| {
+            let wake = wake.clone();
+            WatchService::with_wake(task, move || {
+                let _ = wake.try_send(());
+            })
+        };
+        let mut cached = None;
         let mut startup = true;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
-            let (tasks, safety_interval) = match r.engine.lock().ok().and_then(|e| {
-                Some((
-                    e.tasks().ok()?,
-                    e.setting(crate::reconciliation::KEY).ok().flatten(),
-                ))
-            }) {
-                Some(t) => t,
-                None => continue,
-            };
-            let due = if !r.paused.load(Ordering::Relaxed) {
-                r.engine
-                    .lock()
-                    .ok()
-                    .and_then(|e| e.schedule_tick(now() as i64).ok())
-                    .unwrap_or_default()
+            // Bound queue writes during bursts, but wake immediately from idle.
+            let next = watched.values().filter_map(|w| w.ready_at).min();
+            if startup || next.is_some() {
+                let tick = Duration::from_millis(250);
+                let wait = next
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                    .unwrap_or(tick);
+                std::thread::sleep(wait.min(tick));
+                let _ = signals.try_recv();
             } else {
-                vec![]
+                // Check schedules, configuration and root health even without events.
+                let _ = signals.recv_timeout(Duration::from_secs(1));
+            }
+            let due = {
+                let Ok(e) = r.engine.lock() else { continue };
+                // total_changes is an in-memory counter. Periodically refresh even
+                // without local writes to pick up other database connections.
+                let revision = e.revision();
+                if !matches!(&cached, Some((rev, until, _, _)) if *rev == revision && Instant::now() < *until)
+                {
+                    let (Ok(tasks), Ok(interval)) =
+                        (e.tasks(), e.setting(crate::reconciliation::KEY))
+                    else {
+                        continue;
+                    };
+                    watched.retain(|id, _| {
+                        tasks.iter().any(|t| {
+                            t.id == *id && (t.monitor || t.login || !t.schedule.kind.is_empty())
+                        })
+                    });
+                    cached = Some((
+                        revision,
+                        Instant::now() + Duration::from_secs(30),
+                        tasks,
+                        interval,
+                    ));
+                }
+                let (_, _, tasks, _) = cached.as_ref().unwrap();
+                if !r.paused.load(Ordering::Relaxed)
+                    && tasks.iter().any(|t| !t.schedule.kind.is_empty())
+                {
+                    e.tick_tasks(tasks, now() as i64).unwrap_or_default()
+                } else {
+                    vec![]
+                }
             };
-            watched.retain(|id, _| {
-                tasks
-                    .iter()
-                    .any(|t| t.id == *id && (t.monitor || t.login || !t.schedule.kind.is_empty()))
-            });
+            let (_, _, tasks, safety_interval) = cached.as_ref().unwrap();
             for t in tasks
-                .into_iter()
+                .iter()
                 .filter(|t| t.monitor || t.login || !t.schedule.kind.is_empty())
             {
-                if watched.get(&t.id).is_none_or(|w| w.task != t) {
+                if watched.get(&t.id).is_none_or(|w| &w.task != t) {
                     let watch = if t.monitor {
-                        match WatchService::new(&t) {
+                        match open_watch(t) {
                             Ok(w) => Some(w),
                             Err(e) => {
                                 let _=app.emit("background-error",format!("{}: watcher unavailable; 5-minute reconciliation fallback: {e}",t.name));
@@ -80,11 +111,11 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                             if !e
                                 .tasks()
                                 .ok()
-                                .is_some_and(|tasks| tasks.iter().any(|current| current == &t))
+                                .is_some_and(|tasks| tasks.iter().any(|current| current == t))
                             {
                                 continue;
                             }
-                            match initial_work(&e, &t, startup) {
+                            match initial_work(&e, t, startup) {
                                 Ok(last) => last,
                                 Err(error) => {
                                     let _ = app
@@ -103,8 +134,8 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                             watch_retry_at: Instant::now() + Duration::from_secs(30),
                             recovery_pending: false,
                             reconciled_at: Instant::now(),
-                            last,
-                            events: 0,
+                            ready_at: last
+                                .map(|at| at + Duration::from_secs(t.debounce_secs.max(1))),
                             failures: 0,
                             retry_at: Instant::now(),
                         },
@@ -113,14 +144,14 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                 let w = watched.get_mut(&t.id).unwrap();
                 if t.monitor && w.watch.is_none() && Instant::now() >= w.watch_retry_at {
                     w.watch_retry_at = Instant::now() + Duration::from_secs(30);
-                    if let Ok(watch) = WatchService::new(&t) {
+                    if let Ok(watch) = open_watch(t) {
                         w.watch = Some(watch);
                         // Notifications cannot reconstruct changes while disconnected.
                         w.recovery_pending = true;
                     }
                 }
                 if due.contains(&t.id) {
-                    w.last = Some(Instant::now() - Duration::from_secs(t.debounce_secs));
+                    w.ready_at = Some(Instant::now());
                 }
                 let mut batch = w.watch.as_ref().map(|w| w.poll()).unwrap_or_default();
                 if batch.watch_lost {
@@ -148,7 +179,7 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                         if !e
                             .tasks()
                             .ok()
-                            .is_some_and(|tasks| tasks.iter().any(|current| current == &t))
+                            .is_some_and(|tasks| tasks.iter().any(|current| current == t))
                         {
                             continue;
                         }
@@ -170,25 +201,23 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                     if batch.uncertain {
                         w.reconciled_at = Instant::now();
                     }
-                    w.last = Some(Instant::now());
-                    w.events += batch.events;
+                    w.ready_at = Some(
+                        Instant::now() + batch.quiet_period(t.debounce_secs, w.ready_at.is_some()),
+                    );
                 }
                 if r.paused.load(Ordering::Relaxed) || Instant::now() < w.retry_at {
                     continue;
                 }
-                let due = w
-                    .last
-                    .is_some_and(|x| x.elapsed() >= Duration::from_secs(t.debounce_secs.max(1)));
-                if !due {
+                if w.ready_at.is_none_or(|at| Instant::now() < at) {
                     continue;
                 }
-                w.last = None;
+                w.ready_at = None;
                 let result = r
                     .engine
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Engine lock failed"))
                     .and_then(|mut e| {
-                        if !e.tasks()?.iter().any(|current| current == &t) {
+                        if !e.tasks()?.iter().any(|current| current == t) {
                             return Ok(None);
                         }
                         e.process_queue(&t.id)
@@ -198,7 +227,6 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                         if plan.metrics.reconciliations > 0 {
                             w.reconciled_at = Instant::now();
                         }
-                        w.events = 0;
                         w.failures = 0;
                         let pending = r
                             .engine
@@ -285,7 +313,8 @@ pub fn start(app: tauri::AppHandle, r: Runtime) {
                         if w.failures <= t.retries {
                             let delay = Duration::from_secs((1u64 << w.failures.min(6)) * 2);
                             w.retry_at = Instant::now() + delay;
-                            w.last = Some(Instant::now());
+                            w.ready_at =
+                                Some(Instant::now() + Duration::from_secs(t.debounce_secs.max(1)));
                         } else if r.engine.lock().ok().is_some_and(|e| {
                             crate::notification_policy::enabled(
                                 &e,

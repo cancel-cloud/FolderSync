@@ -17,6 +17,18 @@ impl Engine {
         t: &Task,
         m: &mut Metrics,
     ) -> Result<()> {
+        self.transfer_staged(source, target, digest, (expected_destination, None), t, m)
+    }
+    pub(crate) fn transfer_staged(
+        &self,
+        source: &Path,
+        target: &Path,
+        digest: &str,
+        destination: (Option<&str>, Option<&Path>),
+        t: &Task,
+        m: &mut Metrics,
+    ) -> Result<()> {
+        let (expected_destination, reserved) = destination;
         let parent = target.parent().context("Missing target parent")?;
         let parent_identity = crate::fs::native_file_id(parent)?;
         // Capture destination content before any potentially slow staging work.
@@ -43,14 +55,20 @@ impl Engine {
             destination_before.as_deref() == expected_destination,
             "Destination changed after review/backup"
         );
-        let stage = target
-            .parent()
-            .context("Missing target parent")?
-            .join(format!(".foldersync-stage-{}", uuid::Uuid::new_v4()));
-        self.index.db.execute(
-            "INSERT INTO staging VALUES(?,?)",
-            rusqlite::params![stage.to_string_lossy(), t.id],
-        )?;
+        let stage = if let Some(path) = reserved {
+            ensure!(
+                expected_destination.is_none() && path.parent() == Some(parent),
+                "Invalid staging reservation"
+            );
+            path.to_path_buf()
+        } else {
+            let path = parent.join(format!(".foldersync-stage-{}", uuid::Uuid::new_v4()));
+            self.index.db.execute(
+                "INSERT INTO staging VALUES(?,?)",
+                rusqlite::params![path.to_string_lossy(), t.id],
+            )?;
+            path
+        };
         let result = (|| -> Result<()> {
             let mut options = OpenOptions::new();
             options.read(true);
@@ -77,7 +95,7 @@ impl Engine {
             let start = std::time::Instant::now();
             let mut count = 0;
             let mut hash = blake3::Hasher::new();
-            let mut buf = vec![0; 256 * 1024];
+            let mut buf = vec![0; before.len().clamp(4096, 256 * 1024) as usize];
             loop {
                 crate::progress::check_cancel(Some(&self.cancel))?;
                 let n = input.read(&mut buf)?;
@@ -248,7 +266,7 @@ impl Engine {
         if stage.exists() {
             let _ = fs::remove_file(&stage);
         }
-        if !stage.exists() {
+        if reserved.is_none() && !stage.exists() {
             self.index.db.execute(
                 "DELETE FROM staging WHERE path=?",
                 [stage.to_string_lossy().as_ref()],

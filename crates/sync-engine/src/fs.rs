@@ -268,7 +268,12 @@ fn hash_file_named(
         progress.hashed_file(Path::new(label.as_ref()), 0, length);
     }
     let mut h = blake3::Hasher::new();
-    let mut buf = vec![0; 256 * 1024];
+    let capacity = if progress.is_some() {
+        length.clamp(4096, 256 * 1024) as usize
+    } else {
+        256 * 1024
+    };
+    let mut buf = vec![0; capacity];
     let mut size = 0;
     loop {
         crate::progress::check_cancel(cancel)?;
@@ -387,7 +392,7 @@ pub(crate) fn read_entry_matched(
     }))
 }
 pub fn scan(root: &Path, scope: &Scope, metrics: &mut Metrics) -> Result<Tree> {
-    scan_controlled(root, scope, metrics, None, None)
+    scan_controlled(root, scope, metrics, None, None, comparison_workers())
 }
 pub(crate) fn scan_controlled(
     root: &Path,
@@ -395,6 +400,7 @@ pub(crate) fn scan_controlled(
     metrics: &mut Metrics,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: Option<&ProgressState>,
+    workers: usize,
 ) -> Result<Tree> {
     crate::progress::check_cancel(cancel)?;
     root_identity(root)?;
@@ -435,7 +441,7 @@ pub(crate) fn scan_controlled(
     type Chunk = (Tree, Metrics, Result<()>);
     let results = std::thread::scope(|threads| -> Result<Vec<Chunk>> {
         let mut handles = Vec::new();
-        for _ in 0..comparison_workers().min(paths.len()) {
+        for _ in 0..workers.min(paths.len()) {
             handles.push(threads.spawn(|| -> Chunk {
                 let mut tree = Tree::new();
                 let mut local = Metrics::default();

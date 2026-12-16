@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -208,9 +208,16 @@ export default function App() {
   const date = (seconds: number) => formatDate(seconds, lang);
   const bytes = (value: number) => formatBytes(value, lang);
   const meta = (entry: Entry | null) => entryLabel(entry, lang);
+  const statusByTask = useMemo(() => {
+    const index = new Map<string, TaskStatus>();
+    for (const status of statuses) {
+      if (!index.has(status.task_id)) index.set(status.task_id, status);
+    }
+    return index;
+  }, [statuses]);
   const deletionReady =
     !!task &&
-    !!statuses.find((s) => s.task_id === task.id)?.deletion_baseline_run &&
+    !!statusByTask.get(task.id)?.deletion_baseline_run &&
     JSON.stringify(tasks.find((t) => t.id === task.id)?.scope) ===
       JSON.stringify(task.scope) &&
     ["TwoWay", "Mirror"].includes(task.mode);
@@ -451,7 +458,7 @@ export default function App() {
       snapshot.deletion_policy.enabled &&
       (!tasks.some((stored) => stored.id === snapshot.id) ||
         JSON.stringify(snapshot.deletion_policy) !==
-        JSON.stringify(previous?.deletion_policy) ||
+          JSON.stringify(previous?.deletion_policy) ||
         snapshot.monitor !== previous?.monitor ||
         snapshot.login !== previous?.login ||
         JSON.stringify(snapshot.schedule) !==
@@ -942,110 +949,105 @@ export default function App() {
                         </Button>
                         <div className="task-group-items">
                           {!collapsedGroups.includes(group.name) &&
-                            group.tasks.map((t) => (
-                              <article className="task-card" key={t.id}>
-                                <div className="task-top">
-                                  <input
-                                    type="checkbox"
-                                    aria-label={tr(
-                                      `Select ${t.name}`,
-                                      `${t.name} auswählen`,
-                                    )}
-                                    disabled={busy}
-                                    checked={selected.includes(t.id)}
-                                    onChange={(e) =>
-                                      setSelected(
-                                        e.target.checked
-                                          ? [...selected, t.id]
-                                          : selected.filter((x) => x !== t.id),
-                                      )
-                                    }
-                                  />
-                                  <div className="task-icon">
-                                    {t.mode === "TwoWay" ? (
-                                      <ArrowLeftRight size={20} />
-                                    ) : t.mode === "Copy" ? (
-                                      <Copy size={20} />
-                                    ) : (
-                                      <ArrowRight size={20} />
-                                    )}
-                                  </div>
-                                  <div className="task-title">
-                                    <h2>{t.name}</h2>
-                                    <small>ID: {t.identifier || t.id}</small>
-                                    <span>
-                                      {modeLabels[t.mode]}
-                                      {t.group && ` · ${t.group}`}
+                            group.tasks.map((t) => {
+                              const status = statusByTask.get(t.id);
+                              return (
+                                <article className="task-card" key={t.id}>
+                                  <div className="task-top">
+                                    <input
+                                      type="checkbox"
+                                      aria-label={tr(
+                                        `Select ${t.name}`,
+                                        `${t.name} auswählen`,
+                                      )}
+                                      disabled={busy}
+                                      checked={selected.includes(t.id)}
+                                      onChange={(e) =>
+                                        setSelected(
+                                          e.target.checked
+                                            ? [...selected, t.id]
+                                            : selected.filter(
+                                                (x) => x !== t.id,
+                                              ),
+                                        )
+                                      }
+                                    />
+                                    <div className="task-icon">
+                                      {t.mode === "TwoWay" ? (
+                                        <ArrowLeftRight size={20} />
+                                      ) : t.mode === "Copy" ? (
+                                        <Copy size={20} />
+                                      ) : (
+                                        <ArrowRight size={20} />
+                                      )}
+                                    </div>
+                                    <div className="task-title">
+                                      <h2>{t.name}</h2>
+                                      <small>ID: {t.identifier || t.id}</small>
+                                      <span>
+                                        {modeLabels[t.mode]}
+                                        {t.group && ` · ${t.group}`}
+                                      </span>
+                                    </div>
+                                    <span className="badge">
+                                      {triggerLabel(t, lang)}
                                     </span>
                                   </div>
-                                  <span className="badge">
-                                    {triggerLabel(t, lang)}
-                                  </span>
-                                </div>
-                                <PathPair a={t.a} b={t.b} lang={lang} />
-                                <div className="task-bottom">
-                                  <span>
-                                    {statusLabel(
-                                      statuses.find((s) => s.task_id === t.id)
-                                        ?.last_run?.status || "",
-                                      lang,
-                                    ) ||
-                                      tr(
-                                        "Awaiting first run",
-                                        "Wartet auf ersten Lauf",
-                                      )}
-                                    <small>
-                                      {statuses.find((s) => s.task_id === t.id)
-                                        ?.last_run
-                                        ? date(
-                                            statuses.find(
-                                              (s) => s.task_id === t.id,
-                                            )!.last_run!.created_at,
-                                          )
-                                        : "—"}{" "}
-                                      ·{" "}
-                                      {statuses.find((s) => s.task_id === t.id)
-                                        ?.pending_conflicts || 0}{" "}
-                                      {tr(
-                                        "pending conflicts",
-                                        "offene Konflikte",
-                                      )}
-                                    </small>
-                                    <small>
-                                      {tr("Next", "Nächster Lauf")}:{" "}
-                                      {statuses.find((s) => s.task_id === t.id)
-                                        ?.next_run
-                                        ? date(
-                                            statuses.find(
-                                              (s) => s.task_id === t.id,
-                                            )!.next_run!,
-                                          )
-                                        : "—"}
-                                    </small>
-                                  </span>
-                                  <div>
-                                    <Button
-                                      variant="ghost"
-                                      onClick={() => void details(t)}
-                                    >
-                                      {tr("Details", "Details")}
-                                    </Button>
-                                    <Button
-                                      variant="outline"
-                                      onClick={() => edit(t)}
-                                    >
-                                      {tr("Configure", "Konfigurieren")}
-                                    </Button>
-                                    <Button
-                                      disabled={busy}
-                                      onClick={() => void preview(t)}
-                                    >
-                                      {tr("Preview / Run", "Vorschau / Start")}
-                                    </Button>
+                                  <PathPair a={t.a} b={t.b} lang={lang} />
+                                  <div className="task-bottom">
+                                    <span>
+                                      {statusLabel(
+                                        status?.last_run?.status || "",
+                                        lang,
+                                      ) ||
+                                        tr(
+                                          "Awaiting first run",
+                                          "Wartet auf ersten Lauf",
+                                        )}
+                                      <small>
+                                        {status?.last_run
+                                          ? date(status.last_run.created_at)
+                                          : "—"}{" "}
+                                        · {status?.pending_conflicts || 0}{" "}
+                                        {tr(
+                                          "pending conflicts",
+                                          "offene Konflikte",
+                                        )}
+                                      </small>
+                                      <small>
+                                        {tr("Next", "Nächster Lauf")}:{" "}
+                                        {status?.next_run
+                                          ? date(status.next_run)
+                                          : "—"}
+                                      </small>
+                                    </span>
+                                    <div>
+                                      <Button
+                                        variant="ghost"
+                                        onClick={() => void details(t)}
+                                      >
+                                        {tr("Details", "Details")}
+                                      </Button>
+                                      <Button
+                                        variant="outline"
+                                        onClick={() => edit(t)}
+                                      >
+                                        {tr("Configure", "Konfigurieren")}
+                                      </Button>
+                                      <Button
+                                        disabled={busy}
+                                        onClick={() => void preview(t)}
+                                      >
+                                        {tr(
+                                          "Preview / Run",
+                                          "Vorschau / Start",
+                                        )}
+                                      </Button>
+                                    </div>
                                   </div>
-                                </div>
-                              </article>
-                            ))}
+                                </article>
+                              );
+                            })}
                         </div>
                       </section>
                     ))}
@@ -1375,13 +1377,24 @@ export default function App() {
                   <label>
                     {tr("Debounce (seconds)", "Wartezeit (Sekunden)")}
                     <NumberInput
-                      min={1}
+                      min={0}
                       max={3600}
                       value={task.debounce_secs}
                       onChange={(e) =>
                         patch({ debounce_secs: Number(e.target.value) })
                       }
+                      aria-label={tr(
+                        "Debounce (seconds)",
+                        "Wartezeit (Sekunden)",
+                      )}
+                      aria-describedby="debounce-help"
                     />
+                    <small id="debounce-help">
+                      {tr(
+                        "0 = automatic (400 ms for a single change, 1 s for bursts)",
+                        "0 = automatisch (400 ms bei einer Änderung, 1 s bei mehreren)",
+                      )}
+                    </small>
                   </label>
                   <label>
                     {tr(

@@ -193,7 +193,7 @@ export function newTask(mode: Mode = "TwoWay"): Task {
       skip_system: false,
     },
     monitor: false,
-    debounce_secs: 20,
+    debounce_secs: 0,
     retries: 3,
     bandwidth_kib: 0,
     transfer_concurrency: 4,

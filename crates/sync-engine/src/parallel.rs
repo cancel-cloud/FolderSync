@@ -1,4 +1,4 @@
-use crate::{index::Index, *};
+use crate::{engine::Observation, index::Index, *};
 use anyhow::{Result, anyhow};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -16,8 +16,9 @@ fn file_phase(o: &Operation) -> bool {
     !matches!(o.action, Action::DeleteA | Action::DeleteB)
         && !o.a.iter().chain(o.b.iter()).any(|e| e.directory)
 }
+type Completion = (usize, Operation, Metrics, Result<Option<Observation>>);
 enum Event {
-    Completed(Box<(usize, Operation, Metrics, Result<()>)>),
+    Completed(Box<Completion>),
     Failed(anyhow::Error),
 }
 impl Engine {
@@ -28,6 +29,7 @@ impl Engine {
         task: &Task,
         operations: &[Operation],
         metrics: &mut Metrics,
+        manual: bool,
     ) -> Result<()> {
         let next = AtomicUsize::new(0);
         let completed = AtomicUsize::new(0);
@@ -36,7 +38,8 @@ impl Engine {
         let progress = &self.progress;
         let results = std::thread::scope(|threads| -> Result<Vec<(Metrics, Result<()>)>> {
             let mut handles = Vec::new();
-            for _ in 0..crate::fs::comparison_workers().min(operations.len()) {
+            let workers = crate::fs::comparison_workers().min(if manual { usize::MAX } else { 2 });
+            for _ in 0..workers.min(operations.len()) {
                 let next = &next;
                 let completed = &completed;
                 let failed = &failed;
@@ -117,12 +120,13 @@ impl Engine {
                 let end = position
                     + operations[position..]
                         .iter()
+                        .take(128)
                         .take_while(|o| file_phase(o))
                         .count();
                 self.parallel_files(id, task, &mut operations[position..end], metrics, position)?;
                 position = end;
             } else {
-                self.apply_operation(id, task, &mut operations[position], metrics, position)?;
+                self.apply_operation(id, task, &mut operations[position], metrics, position, None)?;
                 position += 1;
             }
         }
@@ -142,7 +146,7 @@ impl Engine {
             if file_transfer(o) {
                 jobs.push((i, o.clone()));
             } else {
-                self.apply_operation(id, task, o, metrics, done)?;
+                self.apply_operation(id, task, o, metrics, done, None)?;
                 done += 1;
             }
         }
@@ -156,11 +160,33 @@ impl Engine {
             .min(budget_limit);
         if count <= 1 {
             for (i, _) in jobs {
-                self.apply_operation(id, task, &mut operations[i], metrics, done)?;
+                self.apply_operation(id, task, &mut operations[i], metrics, done, None)?;
                 done += 1;
             }
             return Ok(());
         }
+        // Reserve new-file stage names durably before any worker creates them.
+        // Overwrites and moves keep their individual backup and recovery barriers.
+        let mut stages = vec![None; operations.len()];
+        {
+            let tx = self.index.db.transaction()?;
+            for (i, op) in &jobs {
+                let root = match op.action {
+                    Action::CopyToB if op.b.is_none() => &task.b,
+                    Action::CopyToA if op.a.is_none() => &task.a,
+                    _ => continue,
+                };
+                let stage = crate::fs::safe_path(root, &op.path)?
+                    .with_file_name(format!(".foldersync-stage-{}", uuid::Uuid::new_v4()));
+                tx.execute(
+                    "INSERT INTO staging VALUES(?,?)",
+                    rusqlite::params![stage.to_string_lossy(), task.id],
+                )?;
+                stages[*i] = Some(stage);
+            }
+            tx.commit()?;
+        }
+        let mut observations = Vec::new();
         let mut worker_task = task.clone();
         if worker_task.bandwidth_kib > 0 {
             worker_task.bandwidth_kib /= count as u64;
@@ -180,6 +206,7 @@ impl Engine {
                 let cancel = cancel.clone();
                 let storage = &storage;
                 let jobs = &jobs;
+                let stages = &stages;
                 let task = &worker_task;
                 let next = &next;
                 let active = &active;
@@ -208,7 +235,14 @@ impl Engine {
                         let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(current, Ordering::SeqCst);
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            engine.apply_operation(id, task, &mut operation, &mut m, 0)
+                            engine.apply_operation(
+                                id,
+                                task,
+                                &mut operation,
+                                &mut m,
+                                0,
+                                stages[*i].as_deref(),
+                            )
                         }))
                         .unwrap_or_else(|_| Err(anyhow!("Transfer worker panicked")));
                         active.fetch_sub(1, Ordering::SeqCst);
@@ -234,7 +268,9 @@ impl Engine {
                         metrics.scanned_entries += m.scanned_entries;
                         metrics.hashed_bytes += m.hashed_bytes;
                         metrics.copied_bytes += m.copied_bytes;
-                        if let Err(error) = result {
+                        if let Ok(Some(observation)) = result {
+                            observations.push((i, observation));
+                        } else if let Err(error) = result {
                             operation.status = if error.is::<Cancelled>() {
                                 "Cancelled"
                             } else {
@@ -282,6 +318,24 @@ impl Engine {
             s.active_transfers = 0;
             s.completed_entries = done as u64;
         });
+        // Commit successful siblings even on cancellation. Leave any surviving
+        // stage registered so startup recovery can still remove it.
+        if stages.iter().any(Option::is_some) {
+            let tx = self.index.db.unchecked_transaction()?;
+            for (i, observation) in observations {
+                self.record_operation(id, task, &operations[i], &observation)?;
+            }
+            for stage in stages.iter().flatten() {
+                if matches!(std::fs::symlink_metadata(stage), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    tx.execute(
+                        "DELETE FROM staging WHERE path=?",
+                        [stage.to_string_lossy().as_ref()],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
         if let Some(error) = failure {
             return Err(error);
         }

@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub(crate) type Observation = (Option<Entry>, Option<Entry>);
 pub struct Engine {
     pub(crate) index: Index,
     pub cancel: Arc<AtomicBool>,
@@ -268,6 +269,9 @@ impl Engine {
         Ok(roots)
     }
     pub fn preview(&mut self, id: &str) -> Result<Plan> {
+        self.preview_with_workers(id, syncfs::comparison_workers())
+    }
+    pub(crate) fn preview_with_workers(&mut self, id: &str, workers: usize) -> Result<Plan> {
         self.cancel.store(false, Ordering::Relaxed);
         let _progress = self.progress.begin(id, None, ProgressPhase::Discovering, 0);
         let t = self.index.task(id)?;
@@ -283,6 +287,7 @@ impl Engine {
                 &mut m,
                 Some(&self.cancel),
                 Some(&self.progress),
+                workers,
             )?;
             let mut b = syncfs::scan_controlled(
                 &t.b,
@@ -290,6 +295,7 @@ impl Engine {
                 &mut m,
                 Some(&self.cancel),
                 Some(&self.progress),
+                workers,
             )?;
             self.index.put_tree(id, "A", &a)?;
             self.index.put_tree(id, "B", &b)?;
@@ -540,7 +546,7 @@ impl Engine {
         // observation. Manual previews and every plan with a non-equal action
         // retain the complete stale-input barrier before any mutation.
         if manual || p.operations.iter().any(|o| o.action != Action::Unchanged) {
-            self.validate_inputs(&p.task, &p.operations, &mut p.metrics)?;
+            self.validate_inputs(&p.task, &p.operations, &mut p.metrics, manual)?;
         }
         // Persist all mutation intents before touching a file. One durable
         // transaction provides the same write-ahead boundary without a flush
@@ -622,7 +628,20 @@ impl Engine {
             operation.status = "Not run".into();
         }
         let result = (|| -> Result<()> {
-            self.execute_operations(id, &p.task, &mut p.operations, &mut p.metrics)?;
+            let mut execution = p.task.clone();
+            if !manual {
+                // Keep foreground disk access responsive during sustained transfers.
+                let large = p
+                    .operations
+                    .iter()
+                    .flat_map(|op| op.a.iter().chain(&op.b))
+                    .any(|entry| entry.size >= 1024 * 1024);
+                execution.transfer_concurrency =
+                    execution
+                        .transfer_concurrency
+                        .min(if large { 2 } else { 4 });
+            }
+            self.execute_operations(id, &execution, &mut p.operations, &mut p.metrics)?;
             let mut dirs: Vec<_> = p
                 .operations
                 .iter()
@@ -733,12 +752,19 @@ impl Engine {
     fn copy(
         &self,
         t: &Task,
-        path: &str,
-        to_b: bool,
-        expected: &Entry,
-        dest: Option<&Entry>,
+        operation: &Operation,
+        reserved: Option<&Path>,
         m: &mut Metrics,
     ) -> Result<()> {
+        let path = &operation.path;
+        let to_b = operation.action != Action::CopyToA;
+        let (expected, dest) = if to_b {
+            (&operation.a, &operation.b)
+        } else {
+            (&operation.b, &operation.a)
+        };
+        let expected = expected.as_ref().context("Source missing")?;
+        let dest = dest.as_ref();
         let source_root = if to_b { &t.a } else { &t.b };
         let target_root = if to_b { &t.b } else { &t.a };
         ensure!(
@@ -762,11 +788,11 @@ impl Engine {
             self.backup(t, path, if to_b { "B" } else { "A" }, old, m)?;
         }
         fs::create_dir_all(target.parent().context("Missing parent")?)?;
-        self.transfer(
+        self.transfer_staged(
             &source,
             &target,
             &expected.digest,
-            dest.map(|e| e.digest.as_str()),
+            (dest.map(|e| e.digest.as_str()), reserved),
             t,
             m,
         )?;
@@ -904,7 +930,8 @@ impl Engine {
         o: &mut Operation,
         metrics: &mut Metrics,
         completed: usize,
-    ) -> Result<()> {
+        reserved: Option<&Path>,
+    ) -> Result<Option<Observation>> {
         self.progress.update(|s| {
             s.phase = ProgressPhase::Applying;
             s.completed_entries = completed as u64;
@@ -923,29 +950,16 @@ impl Engine {
             } else {
                 "Unchanged".into()
             };
-            return Ok(());
+            return Ok(None);
         }
         o.status = "Applying".into();
         metrics.peak_workers = metrics.peak_workers.max(1);
         crate::progress::check_cancel(Some(&self.cancel))?;
         self.validate(task)?;
         match o.action {
-            Action::CopyToB | Action::MoveToB => self.copy(
-                task,
-                &o.path,
-                true,
-                o.a.as_ref().context("Source missing")?,
-                o.b.as_ref(),
-                metrics,
-            )?,
-            Action::CopyToA => self.copy(
-                task,
-                &o.path,
-                false,
-                o.b.as_ref().context("Source missing")?,
-                o.a.as_ref(),
-                metrics,
-            )?,
+            Action::CopyToB | Action::MoveToB | Action::CopyToA => {
+                self.copy(task, o, reserved, metrics)?
+            }
             Action::DeleteA => self.remove(
                 task,
                 &o.path,
@@ -984,6 +998,22 @@ impl Engine {
             self.read_entry(&task.a, &o.path, &task.scope, metrics)?,
             self.read_entry(&task.b, &o.path, &task.scope, metrics)?,
         );
+        if reserved.is_some() {
+            return Ok(Some((a, b)));
+        }
+        let tx = self.index.db.unchecked_transaction()?;
+        self.record_operation(id, task, o, &(a, b))?;
+        tx.commit()?;
+        Ok(None)
+    }
+    // Called inside the same transaction as the journal completion.
+    pub(crate) fn record_operation(
+        &self,
+        id: &str,
+        task: &Task,
+        o: &Operation,
+        (a, b): &Observation,
+    ) -> Result<()> {
         let digest = if task.mode == Mode::TwoWay {
             if a.as_ref().map(|e| &e.digest) != b.as_ref().map(|e| &e.digest) {
                 self.index.db.execute(
@@ -1000,7 +1030,7 @@ impl Engine {
                 .filter(|x| b.as_ref().is_some_and(|y| x.digest == y.digest))
                 .map(|e| e.digest.clone())
         };
-        let tx = self.index.db.unchecked_transaction()?;
+        let tx = &self.index.db;
         tx.execute(
             "UPDATE journal SET status='Complete' WHERE run=? AND path=?",
             params![id, o.path],
@@ -1013,12 +1043,11 @@ impl Engine {
             "DELETE FROM conflicts WHERE task=? AND path=?",
             params![task.id, path_key(&o.path)],
         )?;
-        Index::remember_common(&tx, &task.id, &path_key(&o.path), a.as_ref(), b.as_ref())?;
+        Index::remember_common(tx, &task.id, &path_key(&o.path), a.as_ref(), b.as_ref())?;
         self.index
             .put_entry(&task.id, "A", &path_key(&o.path), a.as_ref())?;
         self.index
             .put_entry(&task.id, "B", &path_key(&o.path), b.as_ref())?;
-        tx.commit()?;
         Ok(())
     }
     pub fn export(&self) -> Result<String> {

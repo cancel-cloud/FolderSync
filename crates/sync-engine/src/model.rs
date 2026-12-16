@@ -81,7 +81,7 @@ impl Default for Task {
             group: String::new(),
             scope: Scope::default(),
             monitor: false,
-            debounce_secs: 20,
+            debounce_secs: 0,
             retries: 3,
             bandwidth_kib: 0,
             transfer_concurrency: 4,

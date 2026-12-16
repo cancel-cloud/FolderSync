@@ -29,14 +29,21 @@ impl Engine {
                 })?;
         Ok(count as u64)
     }
+    /// Local connection revision for the background worker's configuration cache.
+    pub fn revision(&self) -> u64 {
+        self.index.db.total_changes()
+    }
     pub fn schedule_tick(&self, at: i64) -> Result<Vec<String>> {
+        self.tick_tasks(&self.tasks()?, at)
+    }
+    pub fn tick_tasks(&self, tasks: &[Task], at: i64) -> Result<Vec<String>> {
         use chrono::TimeZone;
         let time = chrono::Local
             .timestamp_opt(at, 0)
             .single()
             .ok_or_else(|| anyhow::anyhow!("Invalid scheduler timestamp"))?;
         let mut due = vec![];
-        for t in self.tasks()? {
+        for t in tasks {
             if t.schedule.kind.is_empty() {
                 continue;
             }
@@ -83,8 +90,10 @@ impl Engine {
         if paths.is_empty() {
             return Ok(None);
         }
-        let mut plan = if paths.iter().any(|p| p == "*") {
-            self.preview(id)?
+        let mut plan = if paths.iter().any(|p| p == "*")
+            || self.index.task(id)?.comparison == Comparison::FullContent
+        {
+            self.preview_with_workers(id, crate::fs::comparison_workers().min(2))?
         } else {
             self.preview_paths(id, &paths)?
         };
@@ -124,13 +133,13 @@ impl Engine {
                 }
             };
         }
-        self.index
-            .db
-            .execute("DELETE FROM dirty WHERE task=?", [id])?;
-        self.index.db.execute(
+        let tx = self.index.db.transaction()?;
+        tx.execute("DELETE FROM dirty WHERE task=?", [id])?;
+        tx.execute(
             "DELETE FROM settings WHERE key=?",
             [format!("watch-events/{id}")],
         )?;
+        tx.commit()?;
         Ok(Some(plan))
     }
 }
@@ -154,6 +163,81 @@ mod observation_tests {
         fs::write(task.a.join("equal"), "observed common content").unwrap();
         fs::write(task.b.join("equal"), "observed common content").unwrap();
         (dir, engine, task)
+    }
+
+    #[test]
+    fn restart_cleans_partial_and_unused_reservations_then_retries() {
+        let (dir, engine, task) = fixture();
+        let data = vec![42; 1024 * 1024];
+        let tx = engine.index.db.unchecked_transaction().unwrap();
+        for i in 0..4 {
+            fs::write(task.a.join(i.to_string()), &data).unwrap();
+            let stage = task
+                .b
+                .join(format!(".foldersync-stage-{}", uuid::Uuid::new_v4()));
+            tx.execute(
+                "INSERT INTO staging VALUES(?,?)",
+                params![stage.to_string_lossy(), task.id],
+            )
+            .unwrap();
+            if i < 2 {
+                fs::write(stage, &data[..4096]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        engine.queue_paths(&task.id, &[], true).unwrap();
+        drop(engine);
+        let mut engine = Engine::open(&dir.path().join("state")).unwrap();
+        assert_eq!(fs::read_dir(&task.b).unwrap().count(), 1);
+        assert_eq!(
+            engine
+                .index
+                .db
+                .query_row("SELECT COUNT(*) FROM staging", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let plan = engine.process_queue(&task.id).unwrap().unwrap();
+        assert!(plan.metrics.peak_workers <= 2);
+        for i in 0..4 {
+            assert_eq!(fs::read(task.b.join(i.to_string())).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn automated_copy_commits_each_batch_and_clears_stages() {
+        let (_dir, mut engine, task) = fixture();
+        for i in 0..131 {
+            let from = if i % 2 == 0 { &task.a } else { &task.b };
+            fs::write(from.join(i.to_string()), i.to_string()).unwrap();
+        }
+        engine.queue_paths(&task.id, &[], true).unwrap();
+        let plan = engine.process_queue(&task.id).unwrap().unwrap();
+        assert_eq!(plan.status, "Applied");
+        assert!(plan.metrics.peak_workers <= 4);
+        for i in 0..131 {
+            let to = if i % 2 == 0 { &task.b } else { &task.a };
+            assert_eq!(
+                fs::read_to_string(to.join(i.to_string())).unwrap(),
+                i.to_string()
+            );
+        }
+        let count = |sql| {
+            engine
+                .index
+                .db
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM staging"), 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM journal WHERE status='Complete'"),
+            131
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM baseline WHERE digest IS NOT NULL"),
+            132
+        );
     }
 
     #[test]

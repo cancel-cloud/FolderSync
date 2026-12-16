@@ -25,7 +25,24 @@ pub struct EventBatch {
     pub uncertain: bool,
     pub watch_lost: bool,
     pub events: u64,
+    pub needs_settle: bool,
     pub renames: Vec<RenameHint>,
+}
+impl EventBatch {
+    pub fn quiet_period(&self, seconds: u64, pending: bool) -> Duration {
+        if seconds != 0 {
+            Duration::from_secs(seconds)
+        } else if !pending
+            && !self.uncertain
+            && !self.needs_settle
+            && self.renames.is_empty()
+            && self.paths.len() == 1
+        {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
 }
 #[derive(Debug)]
 pub struct RenameHint {
@@ -106,6 +123,13 @@ impl Collector {
                 if matches!(event.kind, EventKind::Access(_)) {
                     return;
                 }
+                self.batch.needs_settle |= !matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Modify(
+                            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)
+                        )
+                );
                 self.batch.events = self.batch.events.saturating_add(1);
                 if self.batch.uncertain {
                     return;
@@ -187,6 +211,7 @@ impl Collector {
     fn drain(&mut self) -> EventBatch {
         self.expire_renames();
         let mut batch = std::mem::take(&mut self.batch);
+        batch.needs_settle |= self.pending_renames.iter().any(Option::is_some);
         batch.paths = std::mem::take(&mut self.paths).into_iter().collect();
         self.buffered_bytes = 0;
         batch
@@ -194,6 +219,9 @@ impl Collector {
 }
 impl WatchService {
     pub fn new(task: &Task) -> Result<Self> {
+        Self::with_wake(task, || {})
+    }
+    pub fn with_wake(task: &Task, wake: impl Fn() + Send + 'static) -> Result<Self> {
         let roots = [task.a.clone(), task.b.clone()];
         let identities = [
             crate::fs::root_identity(&task.a)?,
@@ -201,9 +229,21 @@ impl WatchService {
         ];
         let collector = Arc::new(Mutex::new(Collector::new([task.a.clone(), task.b.clone()])));
         let sink = collector.clone();
-        let mut watcher = notify::recommended_watcher(move |event| match sink.lock() {
-            Ok(mut collector) => collector.receive(event),
-            Err(poisoned) => poisoned.into_inner().invalidate(),
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let first = match sink.lock() {
+                Ok(mut collector) => {
+                    let idle = collector.batch.events == 0 && !collector.batch.uncertain;
+                    collector.receive(event);
+                    idle && (collector.batch.events != 0 || collector.batch.uncertain)
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().invalidate();
+                    true
+                }
+            };
+            if first {
+                wake();
+            }
         })?;
         watcher.watch(&task.a, RecursiveMode::Recursive)?;
         watcher.watch(&task.b, RecursiveMode::Recursive)?;
@@ -269,6 +309,25 @@ fn internal(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_isolated_changes_use_the_short_delay() {
+        let mut batch = EventBatch {
+            paths: vec!["a".into()],
+            ..Default::default()
+        };
+        assert_eq!(batch.quiet_period(0, false), Duration::from_millis(400));
+        assert_eq!(batch.quiet_period(5, false), Duration::from_secs(5));
+        assert_eq!(batch.quiet_period(0, true), Duration::from_secs(1));
+        batch.paths.push("b".into());
+        assert_eq!(batch.quiet_period(0, false), Duration::from_secs(1));
+        batch.paths.pop();
+        batch.needs_settle = true;
+        assert_eq!(batch.quiet_period(0, false), Duration::from_secs(1));
+        batch.needs_settle = false;
+        batch.uncertain = true;
+        assert_eq!(batch.quiet_period(0, false), Duration::from_secs(1));
+    }
 
     #[test]
     fn thirty_five_thousand_changes_fit_without_polling_and_duplicate_saves_coalesce() {
