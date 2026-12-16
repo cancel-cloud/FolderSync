@@ -2,13 +2,15 @@
 members = ["crates/sync-engine", "src-tauri"]
 default-members = ["crates/sync-engine"]
 resolver = "2"
-exclude = ["vendor/notify"]
+exclude = ["vendor/notify", "vendor/glib"]
 
 [patch.crates-io]
+# GTK 3 pins 0.18. Backport gtk-rs-core PR 1343 (RUSTSEC-2024-0429).
+glib = { path = "vendor/glib" }
 notify = { path = "vendor/notify" }
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.1.17"
+version = "0.1.18"
 

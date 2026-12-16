@@ -1,7 +1,7 @@
 {
   "name": "foldersync",
   "private": true,
-  "version": "0.1.17",
+  "version": "0.1.18",
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
@@ -40,6 +40,6 @@
     "typescript": "^5.9",
     "typescript-eslint": "^8.71.2",
     "vite": "^7",
-    "vitest": "^3"
+    "vitest": "^4.1.12"
   }
 }
