@@ -4,8 +4,8 @@
   <p><strong>Keep two folders in sync on Windows.</strong><br>
   Review changes before you apply them, then let FolderSync watch for the next save.</p>
   <p>
-    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.17/FolderSync_0.1.17_x64-setup.exe"><strong>Download for Windows x64</strong></a>
-    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.17">Release notes</a>
+    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.18/FolderSync_0.1.18_x64-setup.exe"><strong>Download for Windows x64</strong></a>
+    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.18">Release notes</a>
     &nbsp; · &nbsp; <a href="docs/product/release-0.1.17.md">Performance report</a>
   </p>
   <p>Windows x64 &nbsp; · &nbsp; Rust + Tauri 2 &nbsp; · &nbsp; English / Deutsch &nbsp; · &nbsp; <a href="LICENSE">MIT</a></p>
@@ -14,6 +14,8 @@
 ---
 
 Connect a working folder to another drive, a USB disk or a reachable network share. FolderSync runs on your PC, keeps its index and file versions locally, and needs no account or cloud service. You can run it on demand, on a schedule or from the system tray.
+
+**[0.1.18 security update](docs/product/release-0.1.18.md)** · The updater now uses the signed Windows installer directly with ZIP support removed. Existing tasks and sync settings stay in place.
 
 ## How fast does a save sync?
 
