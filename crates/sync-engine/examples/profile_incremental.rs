@@ -8,6 +8,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+fn counters() -> [u64; 5] {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::*};
+    let mut times = [FILETIME::default(); 4];
+    let mut io = IO_COUNTERS::default();
+    // SAFETY: the pseudo-handle refers to this process and all outputs are writable.
+    unsafe {
+        let p = GetCurrentProcess();
+        assert_ne!(
+            GetProcessTimes(
+                p,
+                &mut times[0],
+                &mut times[1],
+                &mut times[2],
+                &mut times[3]
+            ),
+            0
+        );
+        assert_ne!(GetProcessIoCounters(p, &mut io), 0);
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    [
+        (ticks(times[2]) + ticks(times[3])) / 10000,
+        io.ReadTransferCount,
+        io.WriteTransferCount,
+        io.ReadOperationCount,
+        io.WriteOperationCount,
+    ]
+}
+
+#[cfg(windows)]
+fn usage(before: [u64; 5]) -> serde_json::Value {
+    let after = counters();
+    json!({"cpu_ms":after[0]-before[0],"read_bytes":after[1]-before[1],"write_bytes":after[2]-before[2],"reads":after[3]-before[3],"writes":after[4]-before[4]})
+}
+
 fn main() -> Result<()> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -75,9 +111,14 @@ fn main() -> Result<()> {
     let mut engine = Engine::open(&output.join(format!("state-{}", uuid::Uuid::new_v4())))?;
     engine.save_task(&task)?;
     let start = Instant::now();
+    #[cfg(windows)]
+    let before = counters();
     let preview = engine.preview(&task.id)?;
+    eprintln!("preview {:?}", start.elapsed());
     let manual = engine.apply(&preview.id, false)?;
     let manual_ms = start.elapsed().as_millis();
+    #[cfg(windows)]
+    eprintln!("manual {} {}", manual_ms, usage(before));
     ensure!(
         manual
             .operations
@@ -85,9 +126,13 @@ fn main() -> Result<()> {
             .all(|o| o.action == Action::Unchanged)
     );
     let start = Instant::now();
+    #[cfg(windows)]
+    let before = counters();
     engine.queue_paths(&task.id, &[], true)?;
     let automatic = engine.process_queue(&task.id)?.unwrap();
     let automatic_ms = start.elapsed().as_millis();
+    #[cfg(windows)]
+    eprintln!("automatic {} {}", automatic_ms, usage(before));
     ensure!(
         automatic
             .operations

@@ -27,26 +27,32 @@ fn reparse(m: &fs::Metadata) -> bool {
         m.is_symlink()
     }
 }
+#[cfg(windows)]
+fn handle_id(f: &File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    ensure!(
+        unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0,
+        "File identity unavailable"
+    );
+    Ok(format!(
+        "{}:{}:{}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
 pub fn native_file_id(root: &Path) -> Result<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
-        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
         let f = fs::OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(root)?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        ensure!(
-            unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0,
-            "File identity unavailable"
-        );
-        Ok(format!(
-            "{}:{}:{}",
-            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-        ))
+        handle_id(&f)
     }
     #[cfg(not(windows))]
     {
@@ -246,16 +252,23 @@ pub(crate) fn hash_file_controlled(
     let display = progress
         .and_then(ProgressState::snapshot)
         .and_then(|s| s.path);
-    hash_file_named(path, metrics, cancel, progress, display.as_deref())
+    hash_open_file(
+        File::open(path)?,
+        path,
+        metrics,
+        cancel,
+        progress,
+        display.as_deref(),
+    )
 }
-fn hash_file_named(
+fn hash_open_file(
+    mut f: File,
     path: &Path,
     metrics: &mut Metrics,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: Option<&ProgressState>,
     display: Option<&str>,
 ) -> Result<(String, u64)> {
-    let mut f = File::open(path)?;
     let label = display
         .map(std::borrow::Cow::Borrowed)
         .unwrap_or_else(|| path.to_string_lossy());
@@ -367,12 +380,19 @@ pub(crate) fn read_entry_matched(
         });
     }
     let modified = m.modified()?;
-    let file_id = native_file_id(&path).ok();
-    let (digest, size) = if m.is_dir() {
-        ("directory".into(), 0)
+    let (file_id, digest, size) = if m.is_dir() {
+        (native_file_id(&path).ok(), "directory".into(), 0)
     } else {
         ensure!(m.is_file(), "Unsupported file type");
-        hash_file_named(&path, metrics, cancel, progress, Some(relative))?
+        // Bind the identity to the exact handle whose content we hash.
+        let file = File::open(&path)?;
+        #[cfg(windows)]
+        let file_id = handle_id(&file).ok();
+        #[cfg(not(windows))]
+        let file_id = native_file_id(&path).ok();
+        let (digest, size) =
+            hash_open_file(file, &path, metrics, cancel, progress, Some(relative))?;
+        (file_id, digest, size)
     };
     let after = fs::metadata(&path)?;
     ensure!(
@@ -392,16 +412,26 @@ pub(crate) fn read_entry_matched(
     }))
 }
 pub fn scan(root: &Path, scope: &Scope, metrics: &mut Metrics) -> Result<Tree> {
-    scan_controlled(root, scope, metrics, None, None, comparison_workers())
+    scan_controlled(root, scope, metrics, None, None, ScanMode::Foreground)
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ScanMode {
+    Foreground,
+    Background,
+}
+
 pub(crate) fn scan_controlled(
     root: &Path,
     scope: &Scope,
     metrics: &mut Metrics,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: Option<&ProgressState>,
-    workers: usize,
+    mode: ScanMode,
 ) -> Result<Tree> {
+    let workers = match mode {
+        ScanMode::Foreground => comparison_workers(),
+        ScanMode::Background => comparison_workers().min(2),
+    };
     crate::progress::check_cancel(cancel)?;
     root_identity(root)?;
     let matcher = Matcher::new(scope)?;
@@ -445,6 +475,8 @@ pub(crate) fn scan_controlled(
             handles.push(threads.spawn(|| -> Chunk {
                 let mut tree = Tree::new();
                 let mut local = Metrics::default();
+                let mut active_since = std::time::Instant::now();
+                let mut batch = 0;
                 let result = (|| -> Result<()> {
                     loop {
                         crate::progress::check_cancel(cancel)?;
@@ -455,6 +487,18 @@ pub(crate) fn scan_controlled(
                         let Some(relative) = paths.get(i) else {
                             break;
                         };
+                        // Leave headroom for interactive work during sustained
+                        // background scans. Bound pauses on slow drives to one
+                        // per 16 entries. Watcher-only edits bypass this loop.
+                        if mode == ScanMode::Background {
+                            use std::time::{Duration, Instant};
+                            if batch >= 16 && active_since.elapsed() >= Duration::from_millis(32) {
+                                std::thread::sleep(Duration::from_millis(16));
+                                active_since = Instant::now();
+                                batch = 0;
+                            }
+                            batch += 1;
+                        }
                         let result = read_entry_matched(
                             root, relative, &matcher, &mut local, cancel, progress,
                         );

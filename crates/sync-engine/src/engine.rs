@@ -121,7 +121,7 @@ impl Engine {
             self.expand_lineage(&t, &mut a, &mut b, &mut keys, &mut m)?;
             self.index.update_ancestors(id, "A", &keys)?;
             self.index.update_ancestors(id, "B", &keys)?;
-            self.make_plan(t.clone(), &a, &b, keys, m.clone())
+            self.make_plan(t.clone(), &a, &b, keys, m.clone(), true)
         })();
         if let Err(error) = &result {
             self.record_discovery_error(&t, &m, error)?;
@@ -271,9 +271,9 @@ impl Engine {
         Ok(roots)
     }
     pub fn preview(&mut self, id: &str) -> Result<Plan> {
-        self.preview_with_workers(id, syncfs::comparison_workers())
+        self.preview_full(id, syncfs::ScanMode::Foreground)
     }
-    pub(crate) fn preview_with_workers(&mut self, id: &str, workers: usize) -> Result<Plan> {
+    pub(crate) fn preview_full(&mut self, id: &str, mode: syncfs::ScanMode) -> Result<Plan> {
         self.cancel.store(false, Ordering::Relaxed);
         let _progress = self.progress.begin(id, None, ProgressPhase::Discovering, 0);
         let t = self.index.task(id)?;
@@ -290,7 +290,7 @@ impl Engine {
                 &mut m,
                 Some(&self.cancel),
                 Some(&self.progress),
-                workers,
+                mode,
             )?;
             let mut b = syncfs::scan_controlled(
                 &t.b,
@@ -298,7 +298,7 @@ impl Engine {
                 &mut m,
                 Some(&self.cancel),
                 Some(&self.progress),
-                workers,
+                mode,
             )?;
             self.index.put_tree(id, "A", &a)?;
             self.index.put_tree(id, "B", &b)?;
@@ -310,8 +310,11 @@ impl Engine {
                 .chain(pending.iter())
                 .cloned()
                 .collect();
-            self.expand_lineage(&t, &mut a, &mut b, &mut keys, &mut m)?;
-            self.make_plan(t.clone(), &a, &b, keys, m.clone())
+            let check_lineage = t.mode == Mode::TwoWay && !self.index.stable_lineage(id, &a, &b)?;
+            if check_lineage {
+                self.expand_lineage(&t, &mut a, &mut b, &mut keys, &mut m)?;
+            }
+            self.make_plan(t.clone(), &a, &b, keys, m.clone(), check_lineage)
         })();
         if let Err(error) = &result {
             self.record_discovery_error(&t, &m, error)?;
@@ -325,6 +328,7 @@ impl Engine {
         b: &Tree,
         keys: BTreeSet<String>,
         mut metrics: Metrics,
+        check_lineage: bool,
     ) -> Result<Plan> {
         let roots = self.validate(&t)?;
         let mut operations = Vec::new();
@@ -396,7 +400,9 @@ impl Engine {
             });
         }
         crate::renames::protect_ambiguous(t.mode, &mut operations, &baselines);
-        self.protect_lineage(&t, &mut operations, &baselines, &mut metrics)?;
+        if check_lineage {
+            self.protect_lineage(&t, &mut operations, &baselines, &mut metrics)?;
+        }
         for operation in &operations {
             if operation.reason == crate::renames::AMBIGUOUS_RENAME
                 || operation.reason == crate::lineage::LINEAGE_RENAME
@@ -586,18 +592,15 @@ impl Engine {
                 .filter(|o| o.action == Action::Unchanged)
             {
                 if o.a.as_ref().map(|e| &e.digest) == o.b.as_ref().map(|e| &e.digest) {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO baseline VALUES(?,?,?)",
+                    tx.prepare_cached("INSERT INTO baseline VALUES(?,?,?) ON CONFLICT(task,path) DO UPDATE SET digest=excluded.digest WHERE digest IS NOT excluded.digest")?.execute(
                         params![
                             p.task.id,
                             path_key(&o.path),
                             o.a.as_ref().map(|e| &e.digest)
                         ],
                     )?;
-                    tx.execute(
-                        "DELETE FROM conflicts WHERE task=? AND path=?",
-                        params![p.task.id, path_key(&o.path)],
-                    )?;
+                    tx.prepare_cached("DELETE FROM conflicts WHERE task=? AND path=?")?
+                        .execute(params![p.task.id, path_key(&o.path)])?;
                     Index::remember_common(
                         &tx,
                         &p.task.id,

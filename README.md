@@ -4,9 +4,9 @@
   <p><strong>Keep two folders in sync on Windows.</strong><br>
   Review changes before you apply them, then let FolderSync watch for the next save.</p>
   <p>
-    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.19/FolderSync_0.1.19_x64-setup.exe"><strong>Download for Windows x64</strong></a>
-    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.19">Release notes</a>
-    &nbsp; · &nbsp; <a href="docs/product/release-0.1.17.md">Performance report</a>
+    <a href="https://github.com/cancel-cloud/FolderSync/releases/download/v0.1.20/FolderSync_0.1.20_x64-setup.exe"><strong>Download for Windows x64</strong></a>
+    &nbsp; · &nbsp; <a href="https://github.com/cancel-cloud/FolderSync/releases/tag/v0.1.20">Release notes</a>
+    &nbsp; · &nbsp; <a href="docs/product/automatic-verification.md">Performance report</a>
   </p>
   <p>Windows x64 &nbsp; · &nbsp; Rust + Tauri 2 &nbsp; · &nbsp; English / Deutsch &nbsp; · &nbsp; <a href="LICENSE">MIT</a></p>
 </div>
@@ -14,6 +14,8 @@
 ---
 
 Connect a working folder to another drive, a USB disk or a reachable network share. FolderSync runs on your PC, keeps its index and file versions locally, and needs no account or cloud service. You can run it on demand, on a schedule or from the system tray.
+
+**[New in 0.1.20](docs/product/automatic-verification.md)** · Faster full verification with fewer database writes and lower average background CPU use.
 
 **[0.1.19 crash recovery](docs/product/release-0.1.19.md)** · FolderSync can resume cleanup after an interrupted transfer and recover verified file versions when a drive returns.
 
@@ -48,15 +50,21 @@ Earlier installed build. The current version keeps run messages in a fixed statu
 
 ### What happens with 35,000 files per side?
 
-**341 ms for one queued edit** on a quieter PC. FolderSync checked eight entries, verified the destination and skipped a full scan.
+**Automatic verification finished 14.5 seconds sooner** across 70,000 files. FolderSync still read and hashed every file on both sides.
 
-| Windows SSD · same 0.1.18 build | Busy desktop | Quieter desktop | Time saved |
+| Windows x64 · internal SSD | 0.1.19 | 0.1.20 | Change |
 |:--|--:|--:|--:|
-| One queued edit | 1,922 ms | **341 ms** | 82% |
-| Manual Preview and Apply | 99.596 s | **36.480 s** | 63% |
-| Automatic verification | 74.086 s | **60.749 s** | 18% |
+| Automatic verification | 58.507 s | **43.985 s** | 25% less time |
+| Manual Preview and Apply | 36.481 s | **24.777 s** | 32% less time |
+| Automatic CPU time | 86.734 s | **53.828 s** | 38% less |
+| Average automatic CPU use | 12.4% | **10.2%** | Down 2.2 points |
+| Automatic process reads | 1,542 MB | **1,328 MB** | 14% less |
+| Automatic process writes | 2,047 MB | **207 MB** | 90% less |
+| One queued edit | 340 ms | 370 ms | 30 ms longer |
 
-Each column represents one run. The two full checks verified unchanged trees. The edit timer excludes event delivery and the wait for writes to settle. [See the original measurements](docs/product/crash-recovery-and-benchmark.md) and [the separate 0.1.19 results](docs/product/release-0.1.19.md).
+Each column represents one release-mode run on fresh, identical trees. Windows process I/O includes cached data. The edit touched eight entries and skipped a full scan. Its timer excludes notification delivery and debounce.
+
+[Full benchmark and trade-offs](docs/product/automatic-verification.md) · [Earlier busy and quiet desktop results](docs/product/crash-recovery-and-benchmark.md)
 
 ## Start with one folder pair
 
@@ -113,5 +121,5 @@ Packaging needs the [updater signing key](docs/product/github-updates.md). The N
 | Learn more | Guides |
 |:--|:--|
 | How it works | [Architecture](docs/product/architecture.md) · [Sync semantics](docs/product/sync-semantics.md) · [Reference mapping](docs/product/reference-matrix.md) |
-| Performance history | [Incremental discovery](docs/product/benchmarks/latest.json) · [35,000-file scans](docs/product/release-0.1.8.md) · [Watcher reliability](docs/product/release-0.1.9.md) · [Small-file batching](docs/product/release-0.1.17.md) |
+| Performance history | [Automatic verification](docs/product/automatic-verification.md) · [Incremental discovery](docs/product/benchmarks/latest.json) · [35,000-file scans](docs/product/release-0.1.8.md) · [Watcher reliability](docs/product/release-0.1.9.md) · [Small-file batching](docs/product/release-0.1.17.md) |
 | Releases | [GitHub Releases](https://github.com/cancel-cloud/FolderSync/releases) · [Update verification](docs/product/github-updates.md) · [Known work](TODO.md) |

@@ -357,3 +357,36 @@ fn successive_unique_automatic_renames_advance_the_common_identity_checkpoint() 
             .any(|v| v.path == "old.txt" && fs::read(&v.stored).unwrap() == b"common")
     );
 }
+
+#[test]
+fn repeated_full_verification_still_detects_a_divergent_rename() {
+    let (_d, mut e, t) = fixture();
+    for _ in 0..2 {
+        e.queue_paths(&t.id, &[], true).unwrap();
+        let p = e.process_queue(&t.id).unwrap().unwrap();
+        assert_eq!(p.metrics.hashed_bytes, 12);
+        assert!(p.operations.iter().all(|o| o.action == Action::Unchanged));
+    }
+    fs::rename(t.a.join("old.txt"), t.a.join("new.txt")).unwrap();
+    fs::write(t.a.join("new.txt"), b"renamed and edited").unwrap();
+    fs::write(t.b.join("old.txt"), b"opposing edit").unwrap();
+    e.queue_paths(&t.id, &[], true).unwrap();
+    let p = e.process_queue(&t.id).unwrap().unwrap();
+    conflict(&p, "old.txt");
+    conflict(&p, "new.txt");
+    assert!(!t.b.join("new.txt").exists());
+    assert_eq!(fs::read(t.b.join("old.txt")).unwrap(), b"opposing edit");
+}
+
+#[test]
+fn stable_identity_does_not_hide_same_length_edits() {
+    let (_d, mut e, t) = fixture();
+    let path = t.a.join("old.txt");
+    let time = filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+    fs::write(&path, b"edited").unwrap();
+    filetime::set_file_mtime(&path, time).unwrap();
+    e.queue_paths(&t.id, &[], true).unwrap();
+    let p = e.process_queue(&t.id).unwrap().unwrap();
+    assert_eq!(p.metrics.reconciliations, 1);
+    assert_eq!(fs::read(t.b.join("old.txt")).unwrap(), b"edited");
+}

@@ -16,6 +16,41 @@ impl Index {
             |row| row.get(0),
         )?)
     }
+    // Only valid for complete, freshly scanned trees. With no pending links
+    // and every known identity still at its original path, expansion cannot
+    // add keys and protect_lineage cannot create a rename (even for hard links).
+    pub(crate) fn stable_lineage(&self, task: &str, a: &Tree, b: &Tree) -> Result<bool> {
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rename_links WHERE task=?)",
+            [task],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT side,path,file_id FROM baseline_identity WHERE task=? ORDER BY side,path",
+        )?;
+        let mut rows = stmt.query([task])?;
+        while let Some(row) = rows.next()? {
+            let tree = match row.get_ref(0)?.as_str()? {
+                "A" => a,
+                "B" => b,
+                _ => return Ok(false),
+            };
+            let path = row.get_ref(1)?.as_str()?;
+            let id = row.get_ref(2)?.as_str()?;
+            if id.is_empty()
+                || tree
+                    .get(path)
+                    .filter(|e| !e.directory)
+                    .and_then(|e| e.file_id.as_deref())
+                    != Some(id)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn link_candidate(&self, task: &str, origin: &str, target: &str) -> Result<()> {
         let digest:String=self.db.query_row("SELECT COALESCE((SELECT json_extract(json,'$.digest') FROM baseline_identity WHERE task=? AND path=? LIMIT 1),(SELECT digest FROM rename_links WHERE task=? AND target=? LIMIT 1),'')",params![task,origin,task,origin],|r|r.get(0))?;
         // Invalidate first: a crash may invalidate an extra review, but never
@@ -39,8 +74,8 @@ impl Index {
             .filter(|(a, b)| !a.directory && !b.directory && a.digest == b.digest)
         {
             for (side, e) in [("A", a), ("B", b)] {
-                db.execute(
-                    "INSERT OR REPLACE INTO baseline_identity VALUES(?,?,?,?,?)",
+                db.prepare_cached(
+                    "INSERT INTO baseline_identity VALUES(?,?,?,?,?) ON CONFLICT(task,side,path) DO UPDATE SET file_id=excluded.file_id,json=excluded.json WHERE file_id IS NOT excluded.file_id OR json IS NOT excluded.json")?.execute(
                     params![
                         task,
                         side,

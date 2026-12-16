@@ -157,23 +157,50 @@ impl Index {
     }
     pub fn put_tree(&mut self, task: &str, side: &str, tree: &Tree) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute(
-            "DELETE FROM entries WHERE task=? AND side=?",
-            params![task, side],
-        )?;
-        {
-            let mut s = tx.prepare("INSERT INTO entries VALUES(?,?,?,?,?,?,(SELECT generation FROM tasks WHERE id=?),?)")?;
-            for (k, e) in tree {
-                s.execute(params![
-                    task,
-                    side,
-                    k,
-                    k.rsplit_once('/').map(|p| p.0).unwrap_or(""),
-                    serde_json::to_string(e)?,
-                    e.digest,
-                    task,
-                    e.file_id
-                ])?;
+        // A full verification has already hashed every file. Avoid deleting
+        // and reinserting a whole side if every stored file attribute still matches.
+        let unchanged = {
+            let mut stmt = tx.prepare("SELECT path,parent,json,digest,file_id FROM entries WHERE task=? AND side=? ORDER BY path")?;
+            let mut rows = stmt.query(params![task, side])?;
+            let mut matches = true;
+            for (key, entry) in tree {
+                let Some(row) = rows.next()? else {
+                    matches = false;
+                    break;
+                };
+                if row.get_ref(0)?.as_str()? != key
+                    || row.get_ref(1)?.as_str()? != key.rsplit_once('/').map_or("", |p| p.0)
+                    || row.get_ref(2)?.as_str()? != serde_json::to_string(entry)?
+                    || row.get_ref(3)?.as_str()? != entry.digest
+                    || row.get_ref(4)?.as_str_or_null()? != entry.file_id.as_deref()
+                {
+                    matches = false;
+                    break;
+                }
+            }
+            matches && rows.next()?.is_none()
+        };
+        if unchanged {
+            tx.execute("UPDATE entries SET index_generation=(SELECT generation FROM tasks WHERE id=?1) WHERE task=?1 AND side=?2 AND index_generation != (SELECT generation FROM tasks WHERE id=?1)",params![task,side])?;
+        } else {
+            tx.execute(
+                "DELETE FROM entries WHERE task=? AND side=?",
+                params![task, side],
+            )?;
+            {
+                let mut s = tx.prepare("INSERT INTO entries VALUES(?,?,?,?,?,?,(SELECT generation FROM tasks WHERE id=?),?)")?;
+                for (k, e) in tree {
+                    s.execute(params![
+                        task,
+                        side,
+                        k,
+                        k.rsplit_once('/').map(|p| p.0).unwrap_or(""),
+                        serde_json::to_string(e)?,
+                        e.digest,
+                        task,
+                        e.file_id
+                    ])?;
+                }
             }
         }
         tx.commit()?;

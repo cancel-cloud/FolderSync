@@ -93,7 +93,7 @@ impl Engine {
         let mut plan = if paths.iter().any(|p| p == "*")
             || self.index.task(id)?.comparison == Comparison::FullContent
         {
-            self.preview_with_workers(id, crate::fs::comparison_workers().min(2))?
+            self.preview_full(id, crate::fs::ScanMode::Background)?
         } else {
             self.preview_paths(id, &paths)?
         };
